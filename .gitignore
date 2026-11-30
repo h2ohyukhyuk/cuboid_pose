@@ -1,0 +1,17 @@
+# Python environment and caches
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+
+# IDE settings
+.idea/
+
+# Generated Plotly output
+/cuboid.html
+/cuboid-projection.html
+/cuboid-ransac.html
+/cuboid-reconstructed.html
+/plane-point-cloud.html
+/tmp*.tmp
