@@ -10,7 +10,7 @@ __pycache__/
 
 # Generated Plotly output
 /cuboid.html
-/cuboid-projection.html
+#/cuboid-projection.html
 /cuboid-ransac.html
 /cuboid-reconstructed.html
 /plane-point-cloud.html
