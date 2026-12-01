@@ -25,34 +25,97 @@ class CuboidProjectionTests(unittest.TestCase):
                 visible, _ = projection["visible_cuboid_features"](self.model + translation)
                 self.assertEqual(visible.sum(), count)
 
-    def test_fewer_than_three_detections_are_rejected(self):
-        pixels = np.array([[300, 200], [320, 240], [360, 280]], dtype=float)
-        for count in range(3):
+    def test_fewer_than_four_detections_are_rejected(self):
+        pixels = np.array([[300, 200], [320, 240], [360, 280], [260, 280]], dtype=float)
+        for count in range(4):
             with self.subTest(count=count):
-                with self.assertRaisesRegex(ValueError, "At least three"):
+                with self.assertRaisesRegex(ValueError, "At least 4"):
                     projection["estimate_unmatched_translation"](
                         self.model, pixels[:count], self.intrinsics,
                     )
-                with self.assertRaisesRegex(ValueError, "최소 3개"):
-                    projection["make_detected_points"](
-                        pixels, np.arange(3) < count, np.random.default_rng(7),
-                    )
+                sample = projection["make_detected_points"](
+                    pixels, np.arange(4) < count,
+                )
+                self.assertIn("최소 4개", sample.error)
+                self.assertEqual(len(sample.picked), 0)
 
-    def test_exactly_three_detections_get_distinct_visible_matches(self):
+    def test_detection_keeps_all_in_frame_visible_points(self):
+        pixels = np.array([[10, 20], [60, 50], [90, 210], [200, 220], [310, 300], [400, 300], [800, 300]])
+        visible = np.array([True, True, True, True, True, False, True])
+        sample = projection["make_detected_points"](pixels, visible)
+        self.assertIsNone(sample.error)
+        np.testing.assert_array_equal(sample.picked, pixels[:5])
+
+    def test_detection_keeps_both_points_in_a_close_pair(self):
+        pixels = np.array([[100, 100], [112, 100], [180, 100], [100, 180], [180, 180]])
+        sample = projection["make_detected_points"](pixels, np.ones(len(pixels), dtype=bool))
+        self.assertIsNone(sample.error)
+        np.testing.assert_array_equal(sample.picked, pixels)
+
+    def test_reconstruction_status_detects_position_error_at_unchanged_size(self):
+        check = projection["max_corner_error"]
+        status = projection["reconstruction_status"]
+        self.assertIn("여부: 일치", status(check(self.model, self.model[::-1]))[0])
+        shifted = self.model + [0.001, 0, 0]
+        self.assertAlmostEqual(check(self.model, shifted), 0.001)
+        self.assertIn("여부: 불일치", status(check(self.model, shifted))[0])
+
+    def test_seed_507_uses_four_points_and_recovers_the_correct_face(self):
+        rng, phase, camera = projection["initial_simulation"]()
+        scene = projection["create_simulation_scene"](0, phase, camera)
+        capture = projection["simulate_observations"](scene, rng, use_depth=False)
+        self.assertIsNotNone(capture.observations)
+        detections = capture.observations.detected_pixels
+        self.assertEqual(len(detections), 4)
+        distances = np.linalg.norm(detections[:, None] - detections[None, :], axis=2)
+        self.assertLess(distances[np.triu_indices(4, 1)].min(), 24)
+        result = projection["solve_observations"](capture.observations, rng, fit_threshold=1e-6)
+        self.assertEqual(len(result.search.matched_indices), 4)
+        self.assertAlmostEqual(np.linalg.norm(result.search.anchors[0] - result.search.anchors[1]), distances.max())
+        actual_t = scene.camera_rotation @ (scene.object_center - camera)
+        np.testing.assert_allclose(result.scales[1].translation_m, actual_t, atol=1e-8)
+        self.assertAlmostEqual(result.scales[1].scale, scene.model_radius, places=8)
+
+    def test_exactly_four_detections_get_distinct_visible_matches(self):
         points = self.model + [1.0, 0.7, 5.0]
         visible, _ = projection["visible_cuboid_features"](points)
         pixels = projection["project_camera_points"](points, self.intrinsics)
         indices = np.flatnonzero(visible & projection["in_image"](pixels))
-        detected = pixels[indices[[2, 0, 1]]]
+        detected = pixels[indices[[2, 0, 3, 1]]]
 
         result = projection["estimate_unmatched_translation"](self.model, detected, self.intrinsics)
         reprojected_points = self.model + result.translation
         visible, _ = projection["visible_cuboid_features"](reprojected_points)
         reprojected = projection["project_camera_points"](reprojected_points, self.intrinsics)
         matched = result.matched_indices
-        self.assertEqual(len(np.unique(matched)), 3)
+        self.assertEqual(len(np.unique(matched)), 4)
+        distances = np.linalg.norm(detected[:, None] - detected[None, :], axis=2)
+        self.assertAlmostEqual(np.linalg.norm(result.anchors[0] - result.anchors[1]), distances.max())
         self.assertTrue((visible & projection["in_image"](reprojected))[matched].all())
         np.testing.assert_allclose(reprojected[matched], detected, atol=1e-8)
+
+    def test_hypothesis_with_hidden_anchor_is_discarded_before_scoring(self):
+        front = self.sides[:, 2] == 0
+        translation = np.array([0.0, 0.0, 4.0])
+        detected = projection["project_camera_points"](
+            self.model[front] + translation, self.intrinsics,
+        )
+        hidden_anchor = self.model[~front][0]
+        visible_anchor = self.model[front][0]
+        chosen_pair = np.stack((hidden_anchor, visible_anchor))
+
+        def translate_only_hidden_pair(points, *_):
+            if np.array_equal(points, chosen_pair):
+                return translation
+            return np.array([0.0, 0.0, -4.0])
+
+        solve = projection["estimate_unmatched_translation"]
+        with patch.dict(
+            solve.__globals__, estimate_translation=translate_only_hidden_pair,
+            assignment_indices=lambda *_: self.fail("hidden anchor reached scoring"),
+        ):
+            with self.assertRaisesRegex(ValueError, "visible in-frame anchors"):
+                solve(self.model, detected, self.intrinsics)
 
     def test_hidden_rear_face_is_excluded_even_when_pixels_coincide(self):
         front = self.sides[:, 2] == 0
@@ -76,7 +139,7 @@ class CuboidProjectionTests(unittest.TestCase):
     def test_coincident_detections_are_rejected(self):
         with self.assertRaisesRegex(ValueError, "distinct pixels"):
             projection["estimate_unmatched_translation"](
-                self.model, np.full((3, 2), 240), self.intrinsics,
+                self.model, np.full((4, 2), 240), self.intrinsics,
             )
 
     def test_coplanar_cloud_cannot_produce_six_faces(self):
@@ -124,6 +187,8 @@ class CuboidProjectionTests(unittest.TestCase):
                 self.assertEqual(result.planes.shape, (6, 4))
                 self.assertEqual(result.search.model_points.shape, (8, 3))
                 self.assertLess(result.search.total_distance, 1e-7)
+                self.assertEqual(len(result.search.matched_indices), len(result.used_pixels))
+                self.assertLessEqual(len(result.used_pixels), len(observed.detected_pixels))
                 self.assertEqual(len(result.scales), 3)
                 for method in result.scales:
                     with self.subTest(scale_method=method.label):
@@ -136,12 +201,12 @@ class CuboidProjectionTests(unittest.TestCase):
         rng = np.random.default_rng(7)
         capture = projection["simulate_observations"](scene, rng, use_depth=False)
         self.assertIsNone(capture.observations)
-        self.assertIn("최소 3개", capture.error)
+        self.assertIn("최소 4개", capture.error)
         trial = projection["run_trial"]
         with patch.dict(trial.__globals__, create_simulation_scene=lambda *args: scene):
             fig = trial(rng, elapsed=0, phase=np.zeros(6),
                         camera_position=scene.camera_position, use_depth=False)
-        self.assertIn("최소 3개", fig.layout.annotations[-1].text)
+        self.assertIn("최소 4개", fig.layout.annotations[-1].text)
 
     def test_missing_scale_inputs_leave_normalized_pose_available(self):
         observed, rng = self.full_detections(self.create_scene(2, 25))
@@ -160,6 +225,8 @@ class CuboidProjectionTests(unittest.TestCase):
         result = projection["solve_observations"](
             capture.observations, np.random.default_rng(13), fit_threshold=1e-6,
         )
+        self.assertEqual(len(capture.observations.detected_pixels), 4)
+        self.assertEqual(len(result.search.matched_indices), 4)
         depth, plane, height = result.scales
         self.assertIsNone(depth.scale)
         self.assertAlmostEqual(plane.scale, scene.model_radius, places=7)

@@ -94,8 +94,9 @@
         x: [segments.map(p => p[0]), markers.map(p => p[0])],
         y: [segments.map(p => p[1]), markers.map(p => p[1])],
       }, [traces.edges, traces.vertices]);
-      if (traces.anchors !== null) {
-        await Plotly.restyle(graph, {visible: !moved}, [traces.anchors]);
+      const detectionOverlays = [traces.detections, traces.anchors].filter(Number.isInteger);
+      if (detectionOverlays.length) {
+        await Plotly.restyle(graph, {visible: !moved}, detectionOverlays);
       }
     }
   }

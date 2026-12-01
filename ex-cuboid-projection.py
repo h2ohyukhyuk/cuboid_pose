@@ -14,6 +14,8 @@ from plotly.subplots import make_subplots
 
 
 IMAGE_SIZE = (640, 480)
+MIN_DETECTED_CORNERS = 4
+RECONSTRUCTION_TOLERANCE_M = 1e-6
 VERTICAL_FOV = 50.0
 CAMERA_POSITION_CENTER = np.array([0.0, 0.0, 1.3])
 CAMERA_DIRECTION = np.array([0.0, 0.0, -1.0])
@@ -57,6 +59,11 @@ class ImageProjection(NamedTuple):
     visible_edges: list[tuple[int, int]]
 
 
+class DetectionSample(NamedTuple):
+    picked: np.ndarray
+    error: str | None = None
+
+
 class SimulatedCapture(NamedTuple):
     reference: ImageProjection
     observations: ObservationInputs | None
@@ -84,6 +91,7 @@ class ScaleEstimate(NamedTuple):
 
 class ReconstructionEstimate(NamedTuple):
     search: TranslationSearch
+    used_pixels: np.ndarray
     planes: np.ndarray
     inlier_counts: list[int]
     scales: tuple[ScaleEstimate, ...]
@@ -226,15 +234,14 @@ def create_simulation_scene(elapsed, phase, camera_position, *, camera_direction
 # 2. Simulated sensor and DNN inputs
 
 
-def make_detected_points(pixels, visible_vertices, rng, image_size=IMAGE_SIZE):
-    """Simulate unordered image detections with some visible corners missing."""
-    visible_indices = np.flatnonzero(visible_vertices & in_image(pixels, image_size))
-    count = len(visible_indices)
-    if count < 3:
-        raise ValueError(f"영상 안에 보이는 꼭짓점이 {count}개입니다. 최소 3개가 필요합니다.")
-    detection_count = rng.integers(3, count + 1)
-    detected_indices = rng.permutation(visible_indices)[:detection_count]
-    return pixels[detected_indices]
+def make_detected_points(pixels, visible_vertices, image_size=IMAGE_SIZE):
+    """Use all visible cuboid corners that project into the image."""
+    visible_pixels = pixels[visible_vertices & in_image(pixels, image_size)]
+    count = len(visible_pixels)
+    if count < MIN_DETECTED_CORNERS:
+        error = f"2D 검출 실패: 남은 꼭짓점이 {count}개입니다. 최소 {MIN_DETECTED_CORNERS}개가 필요합니다."
+        return DetectionSample(visible_pixels[:0], error)
+    return DetectionSample(visible_pixels)
 
 
 def simulate_observations(scene, rng, *, use_depth):
@@ -244,10 +251,9 @@ def simulate_observations(scene, rng, *, use_depth):
         project_camera_points(camera_points, scene.intrinsics),
         *visible_cuboid_features(camera_points),
     )
-    try:
-        detected_pixels = make_detected_points(reference.pixels, reference.visible_vertices, rng, scene.image_size)
-    except ValueError as error:
-        return SimulatedCapture(reference, None, str(error))
+    sample = make_detected_points(reference.pixels, reference.visible_vertices, scene.image_size)
+    if sample.error:
+        return SimulatedCapture(reference, None, sample.error)
 
     sample_surface = cuboid_fitting_functions()["sample_cuboid_surface"]
     local_cloud = sample_surface(scene.lengths / scene.model_radius, rng)
@@ -257,7 +263,7 @@ def simulate_observations(scene, rng, *, use_depth):
     depth = minimum_image_depth(camera_points, scene.intrinsics, scene.image_size) if use_depth else None
     observations = ObservationInputs(
         intrinsics=scene.intrinsics,
-        detected_pixels=detected_pixels,
+        detected_pixels=sample.picked,
         normalized_cloud=local_cloud @ model_to_camera.T,
         ground_plane=ground_plane,
         known_height=float(scene.lengths[2]),
@@ -299,23 +305,22 @@ def assignment_indices(candidate_count, detection_count):
     return np.array(list(permutations(range(candidate_count), detection_count)))
 
 
-def estimate_unmatched_translation(points_3d, detected_points_2d, intrinsics, image_size=IMAGE_SIZE):
+def estimate_unmatched_translation(
+    points_3d, detected_points_2d, intrinsics, image_size=IMAGE_SIZE,
+):
     """Estimate normalized t from camera-aligned cuboid corners in FACES order."""
     points_3d = np.asarray(points_3d, dtype=float)
     detected_points_2d = np.asarray(detected_points_2d, dtype=float)
     if points_3d.shape != (8, 3):
         raise ValueError("Expected all eight normalized cuboid corners in topology order")
     if (detected_points_2d.ndim != 2 or detected_points_2d.shape[1] != 2
-            or len(detected_points_2d) < 3):
-        raise ValueError("At least three detected image points are required")
+            or len(detected_points_2d) < MIN_DETECTED_CORNERS):
+        raise ValueError(f"At least {MIN_DETECTED_CORNERS} detected image points are required")
 
-    image_pair = max(
-        combinations(range(len(detected_points_2d)), 2),
-        key=lambda pair: np.linalg.norm(
-            detected_points_2d[pair[0]] - detected_points_2d[pair[1]]
-        ),
+    anchor_pair = max(
+        combinations(detected_points_2d, 2), key=lambda pair: np.linalg.norm(pair[0] - pair[1]),
     )
-    anchors = detected_points_2d[list(image_pair)]
+    anchors = np.stack(anchor_pair)
     if np.array_equal(anchors[0], anchors[1]):
         raise ValueError("The detected image points must include distinct pixels")
 
@@ -336,7 +341,10 @@ def estimate_unmatched_translation(points_3d, detected_points_2d, intrinsics, im
 
         reprojected = project_camera_points(camera_points, intrinsics)
         visible, _ = visible_cuboid_features(camera_points)
-        visible_indices = np.flatnonzero(visible & in_image(reprojected, image_size))
+        usable = visible & in_image(reprojected, image_size)
+        if not usable[list(model_pair)].all():
+            continue
+        visible_indices = np.flatnonzero(usable)
         if len(visible_indices) < len(detected_points_2d):
             continue
 
@@ -356,7 +364,7 @@ def estimate_unmatched_translation(points_3d, detected_points_2d, intrinsics, im
             best_distance = total_distance
 
     if best_index is None:
-        raise ValueError("No translation hypothesis has enough visible in-frame corners")
+        raise ValueError("No translation hypothesis has visible in-frame anchors and enough matching corners")
     return TranslationSearch(
         hypotheses[best_index], best_indices, best_distance, anchors,
         hypotheses, hypothesis_scores, best_index, points_3d,
@@ -413,12 +421,15 @@ def estimate_scale_from_known_height(model_points, ground_plane, known_height):
 
 def solve_observations(observations, rng, *, fit_threshold=0.001):
     """Fit geometry and estimate motion and scale using only available observations."""
+    used_pixels = observations.detected_pixels
+    if len(used_pixels) < MIN_DETECTED_CORNERS:
+        raise ValueError(f"2D 검출 실패: 최소 {MIN_DETECTED_CORNERS}개가 필요합니다.")
     fit_cuboid = cuboid_fitting_functions()["fit_normalized_cuboid"]
     planes, inliers, corners = fit_cuboid(
         observations.normalized_cloud, rng, threshold=fit_threshold,
     )
     search = estimate_unmatched_translation(
-        corners, observations.detected_pixels, observations.intrinsics, observations.image_size,
+        corners, used_pixels, observations.intrinsics, observations.image_size,
     )
     camera_points = search.model_points + search.translation
 
@@ -461,7 +472,7 @@ def solve_observations(observations, rng, *, fit_threshold=0.001):
         ) if method.scale is not None else method
         for method in (depth, plane, height)
     )
-    return ReconstructionEstimate(search, planes, inliers, scales, bottom_pixels, ground_points)
+    return ReconstructionEstimate(search, used_pixels, planes, inliers, scales, bottom_pixels, ground_points)
 
 
 # Diagnostics, rendering, and execution
@@ -492,31 +503,32 @@ def add_rgb_axes(fig, *, row, origin, length, labels, directions, negative_lengt
         ), row=row, col=1)
 
 
-def add_selected_hypothesis_projection(fig, search, intrinsics):
-    """Draw the selected wireframe in blue, with hidden edges dashed."""
-    camera_points = search.model_points + search.translation
-    in_front = camera_points[:, 2] > 0
-    projected = camera_points @ intrinsics.T
-    projected[in_front, :2] /= projected[in_front, 2, None]
-    _, visible_edges = visible_cuboid_features(camera_points)
-    visible_edges = set(visible_edges)
-    hidden_u, hidden_v = [], []
-    visible_u, visible_v = [], []
-    for a, b in EDGES:
-        if not (in_front[a] and in_front[b]):
-            continue
-        u, v = (visible_u, visible_v) if (a, b) in visible_edges else (hidden_u, hidden_v)
-        u.extend((projected[a, 0], projected[b, 0], None))
-        v.extend((projected[a, 1], projected[b, 1], None))
+def add_top_hypothesis_projections(fig, search, intrinsics):
+    """Draw the two best hypotheses, with the first-ranked one on top."""
+    ranked = sorted(range(len(search.hypotheses)), key=search.hypothesis_scores.__getitem__)[:2]
+    for rank, index in reversed(list(enumerate(ranked, start=1))):
+        camera_points = search.model_points + search.hypotheses[index]
+        projected = project_camera_points(camera_points, intrinsics)
+        _, visible_edges = visible_cuboid_features(camera_points)
+        visible_edges = set(visible_edges)
+        hidden_u, hidden_v = [], []
+        visible_u, visible_v = [], []
+        for a, b in EDGES:
+            u, v = (visible_u, visible_v) if (a, b) in visible_edges else (hidden_u, hidden_v)
+            u.extend((projected[a, 0], projected[b, 0], None))
+            v.extend((projected[a, 1], projected[b, 1], None))
 
-    for u, v, width, dash, label in (
-        (hidden_u, hidden_v, 1.5, "dash", "가려진 모서리"),
-        (visible_u, visible_v, 3, "solid", "최종 선택 직육면체"),
-    ):
-        fig.add_trace(go.Scatter(
-            x=u, y=v, mode="lines", line=dict(color="#2563eb", width=width, dash=dash),
-            name=label, hoverinfo="skip",
-        ), row=1, col=3)
+        color = "#2563eb" if rank == 1 else "#6b7280"
+        score = search.hypothesis_scores[index]
+        for u, v, width, dash in (
+            (hidden_u, hidden_v, 1.5, "dash"),
+            (visible_u, visible_v, 3, "solid"),
+        ):
+            fig.add_trace(go.Scatter(
+                x=u, y=v, mode="lines", line=dict(color=color, width=width, dash=dash),
+                name=f"{rank}위 · {score:.4g} px", legendgroup=f"hypothesis-{rank}",
+                legendrank=1000 + rank, showlegend=(dash == "solid"), hoverinfo="skip",
+            ), row=1, col=3)
 
 
 def add_scene_and_image(
@@ -581,7 +593,7 @@ def add_scene_and_image(
     projected = pixels[visible_vertices & in_image(pixels)]
     fig.add_trace(go.Scatter(
         x=projected[:, 0], y=projected[:, 1], mode="markers",
-        marker=dict(size=8, color="#cb4a33"), name="보이는 꼭짓점",
+        marker=dict(size=8, color="#87909d"), name="보이는 꼭짓점",
         showlegend=(row == 1),
         hovertemplate="u=%{x:.1f}, v=%{y:.1f} px<extra></extra>",
     ), row=row, col=2)
@@ -601,17 +613,33 @@ def add_scene_and_image(
     }
 
 
+def max_corner_error(original, restored):
+    """Calculate the symmetric maximum nearest-corner distance in meters."""
+    distances = np.linalg.norm(restored[:, None] - original[None, :], axis=2)
+    return float(max(distances.min(axis=0).max(), distances.min(axis=1).max()))
+
+
+def reconstruction_status(max_error):
+    verdict = "일치" if max_error <= RECONSTRUCTION_TOLERANCE_M else "불일치"
+    return (
+        f"3D 복원 일치 여부: {verdict}",
+        f"최대 꼭짓점 오차 {max_error:.3g} m · 기준 {RECONSTRUCTION_TOLERANCE_M:g} m 이하",
+    )
+
+
 def make_figure(
     vertices, pixels, visible_vertices, visible_edges, *,
-    camera_position, search=None, debug_message=None, reconstruction=None,
+    camera_position, detected_pixels=None, search=None,
+    debug_message=None, reconstruction=None,
 ):
     width, height = IMAGE_SIZE
     specs = [[{"type": "scene"}, {"type": "xy"}, {"type": "xy"}]]
-    titles = ["원본 3D 장면", "원본 카메라 영상", "최종 이동 가설 재투영"]
+    titles = ["원본 3D 장면", "원본 카메라 영상", "이동 가설 재투영 · 상위 2개"]
     image_panels = [(1, 2, "x"), (1, 3, "x2")]
     if reconstruction is not None:
         specs.append([{"type": "scene"}, {"type": "xy"}, None])
-        titles.extend(["복원된 3D 장면", "복원 카메라 영상"])
+        verdict, details = reconstruction_status(max_corner_error(vertices, reconstruction[0]))
+        titles.extend([f"복원된 3D 장면<br><sup>{verdict} · {details}</sup>", "복원 카메라 영상"])
         image_panels.append((2, 2, "x3"))
     fig = make_subplots(
         rows=len(specs), cols=3, specs=specs,
@@ -624,6 +652,14 @@ def make_figure(
         add_scene_and_image(fig, *reconstruction, row=2)
 
     intrinsics, camera_rotation = camera_matrices()
+    preview_traces["detections"] = None
+    if detected_pixels is not None:
+        preview_traces["detections"] = len(fig.data)
+        fig.add_trace(go.Scatter(
+            x=detected_pixels[:, 0], y=detected_pixels[:, 1], mode="markers",
+            name="사용한 2D 점" if search is not None else "검출된 2D 점", marker=dict(size=9, color="#dc2626"),
+            hovertemplate="u=%{x:.1f}, v=%{y:.1f} px<extra></extra>",
+        ), row=1, col=2)
     preview_traces["anchors"] = None
     if search is not None:
         preview_traces["anchors"] = len(fig.data)
@@ -633,7 +669,7 @@ def make_figure(
             name="선택한 기준점",
             marker=dict(symbol="circle-open", size=16, color="#136edd", line=dict(width=3)),
         ), row=1, col=2)
-        add_selected_hypothesis_projection(fig, search, intrinsics)
+        add_top_hypothesis_projections(fig, search, intrinsics)
 
     if debug_message:
         fig.add_annotation(
@@ -677,6 +713,7 @@ def report_and_render_reconstruction(scene, observations, estimate):
         print(f"면 {index}: {np.round(plane, 6)} · 인라이어 {count}개")
     print("피팅한 정규화 꼭짓점:", np.round(search.model_points, 6))
     print("모의 2D 검출점 (px):", np.round(observations.detected_pixels, 3))
+    print(f"매칭에 사용한 2D 점: {len(estimate.used_pixels)}/{len(observations.detected_pixels)}개")
     print(f"3D 점 쌍 가설: 56개 · 평가 가능한 가설: {len(search.hypotheses)}개")
     print("추정 t (정규화 단위):", np.round(search.translation, 9))
     print(f"일대일 매칭 재투영 거리 합: {search.total_distance:.6g} px")
@@ -717,14 +754,16 @@ def report_and_render_reconstruction(scene, observations, estimate):
     restored_lengths = np.sort([edge_lengths[edge_axes == axis].mean() for axis in range(3)])
     original_lengths = np.sort(scene.lengths)
     length_errors = np.abs(restored_lengths - original_lengths)
-    vertex_distances = np.linalg.norm(restored_vertices[:, None] - scene.vertices[None, :], axis=2)
-    max_vertex_error = max(vertex_distances.min(axis=0).max(), vertex_distances.min(axis=1).max())
+    max_vertex_error = max_corner_error(scene.vertices, restored_vertices)
     print("\n[직육면체 크기 복원]")
     print("원본 변 길이 (m, 짧은 순):", np.round(original_lengths, 9))
     print("복원한 변 길이 (m, 짧은 순):", np.round(restored_lengths, 9))
     print("변 길이 절대 오차 (m):", length_errors)
     print(f"양방향 최대 최근접 꼭짓점 오차: {max_vertex_error:.3e} m")
     print(f"크기 일치 여부 (각 변 오차 1e-6 m 이하): {'일치' if length_errors.max() <= 1e-6 else '불일치'}")
+
+    verdict, details = reconstruction_status(max_vertex_error)
+    print(f"{verdict} ({details})")
 
     restored_camera_position = restored_center - world_displacement
     restored_image = project_cuboid(
@@ -741,6 +780,7 @@ def run_trial(rng, *, elapsed, phase, camera_position, use_depth):
     error = capture.error
     estimate = None
     reconstruction = None
+    displayed_pixels = observations.detected_pixels if observations is not None else None
     print("원본 변 길이 (m):", np.round(scene.lengths, 4))
     print("실제 카메라 위치 (m):", np.round(scene.camera_position, 9))
     if observations is not None:
@@ -750,11 +790,13 @@ def run_trial(rng, *, elapsed, phase, camera_position, use_depth):
         except ValueError as exc:
             error = str(exc)
         else:
+            displayed_pixels = estimate.used_pixels
             reconstruction = report_and_render_reconstruction(scene, observations, estimate)
     if error:
         print(f"이동 추정 건너뜀: {error}")
     return make_figure(
         scene.vertices, *capture.reference, camera_position=scene.camera_position,
+        detected_pixels=displayed_pixels,
         search=estimate.search if estimate is not None else None,
         debug_message=f"이동 추정 건너뜀<br>{error}" if error else None,
         reconstruction=reconstruction,
@@ -779,11 +821,19 @@ def write_snapshot(fig, output):
             temporary_path.unlink(missing_ok=True)
 
 
+def initial_simulation():
+    """Reproduce the seed-507 near-tie with a 5 mm camera shift along world X."""
+    rng = np.random.default_rng(507)
+    phase = rng.uniform(0, 2 * np.pi, size=6)
+    xy = rng.uniform(-1.0, 1.0, size=2)
+    camera_position = np.r_[xy, rng.uniform(1.0, 1.6)]
+    camera_position[0] -= 0.005
+    return rng, phase, camera_position
+
+
 def save_simulation(output, *, use_depth):
     """Write one HTML snapshot for manual viewing."""
-    rng = np.random.default_rng()
-    phase = rng.uniform(0, 2 * np.pi, size=6)
-    camera_position = CAMERA_POSITION_CENTER + np.array([0.0, 0.0, rng.uniform(-0.3, 0.3)])
+    rng, phase, camera_position = initial_simulation()
     fig = run_trial(rng, elapsed=0, phase=phase, camera_position=camera_position, use_depth=use_depth)
     write_snapshot(fig, output)
     print(f"HTML 저장 경로: {output}")
@@ -804,15 +854,14 @@ def parse_camera_position(payload):
 
 def serve_simulation(*, use_depth):
     """Serve one fixed cuboid and recompute its pose on explicit browser requests."""
-    rng = np.random.default_rng()
-    phase = rng.uniform(0, 2 * np.pi, size=6)
-    initial = CAMERA_POSITION_CENTER + np.array([0.0, 0.0, rng.uniform(-0.3, 0.3)])
-    sample_seed = int(rng.integers(2**32))
     script = camera_controls_script()
 
-    def render_at(camera_position):
+    def render_at(camera_position=None):
+        rng, phase, initial = initial_simulation()
+        if camera_position is None:
+            camera_position = initial
         fig = run_trial(
-            np.random.default_rng(sample_seed), elapsed=0, phase=phase,
+            rng, elapsed=0, phase=phase,
             camera_position=camera_position, use_depth=use_depth,
         )
         fig.layout.meta["cameraPreview"]["recalculateUrl"] = "/recalculate"
@@ -833,7 +882,7 @@ def serve_simulation(*, use_depth):
             if self.path != "/":
                 self.send_error(404)
                 return
-            fig = render_at(initial)
+            fig = render_at()
             self.reply(200, "text/html", fig.to_html(post_script=script))
 
         def do_POST(self):
