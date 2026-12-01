@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>직육면체 카메라 위치 조절</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #edf2f7; color: #162336; font: 16px system-ui, sans-serif; }
+  main { max-width: 1280px; margin: auto; padding: 28px 20px; }
+  h1 { margin: 0 0 20px; font-size: 1.45rem; }
+  h2 { font-size: 1rem; margin: 0 0 10px; }
+  fieldset, section { margin: 0; border: 1px solid #cbd7e5; border-radius: 12px; background: #fff; padding: 14px; }
+  fieldset, .views { display: grid; gap: 16px; }
+  fieldset { grid-template-columns: repeat(3, minmax(0, 1fr)) auto; margin-bottom: 16px; }
+  label { display: grid; grid-template-columns: 1fr auto; gap: 4px 12px; }
+  input { width: 100%; grid-column: 1 / -1; accent-color: #1857b7; }
+  output { font-variant-numeric: tabular-nums; }
+  button { align-self: center; padding: 7px 12px; border-radius: 6px; border: 1px solid #adc3e0; background: #edf5ff; color: #16365e; cursor: pointer; }
+  .views { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  canvas { display: block; width: 100%; height: auto; border: 1px solid #d9e2ef; border-radius: 6px; background: #f8fbff; }
+  @media (max-width: 760px) { .views { grid-template-columns: 1fr; } fieldset { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+</style>
+</head>
+<body>
+<main>
+  <h1>직육면체 카메라 위치 조절</h1>
+  <fieldset>
+    <legend>카메라 위치 (m)</legend>
+    <label>X <output id="x-value" for="x">0.00</output><input id="x" type="range" min="-1" max="1" step="0.01" value="0"></label>
+    <label>Y <output id="y-value" for="y">0.00</output><input id="y" type="range" min="-1" max="1" step="0.01" value="0"></label>
+    <label>Z <output id="z-value" for="z">1.30</output><input id="z" type="range" min="0.4" max="2.2" step="0.01" value="1.3"></label>
+    <button id="reset" type="button">초기 위치</button>
+  </fieldset>
+  <div class="views">
+    <section>
+      <h2>3D 장면</h2>
+      <canvas id="scene" width="640" height="480" aria-label="직육면체, 카메라 위치와 시야를 표시한 3D 장면"></canvas>
+    </section>
+    <section>
+      <h2>카메라 영상 · 640×480 · 수직 FOV 50°</h2>
+      <canvas id="image" width="640" height="480" aria-label="카메라에서 본 직육면체 사영"></canvas>
+    </section>
+  </div>
+</main>
+<script>
+const width = 640;
+const height = 480;
+const focal = (height / 2) / Math.tan(25 * Math.PI / 180);
+const axes = ["x", "y", "z"];
+const sliders = axes.map(axis => document.getElementById(axis));
+const scene = document.getElementById("scene").getContext("2d");
+const image = document.getElementById("image").getContext("2d");
+const faces = [
+  [0, 1, 3, 2], [4, 5, 7, 6], [0, 1, 5, 4],
+  [2, 3, 7, 6], [0, 2, 6, 4], [1, 3, 7, 5],
+];
+const sides = [0.26, 0.30, 0.24];
+const yaw = Math.PI / 5;
+const vertices = Array.from({length: 8}, (_, i) => {
+  const x = ((i >> 2 & 1) - 0.5) * sides[0];
+  const y = ((i >> 1 & 1) - 0.5) * sides[1];
+  return [x * Math.cos(yaw) - y * Math.sin(yaw),
+    x * Math.sin(yaw) + y * Math.cos(yaw), (i & 1) * sides[2]];
+});
+const center = [0, 0, sides[2] / 2];
+const subtract = (a, b) => a.map((value, i) => value - b[i]);
+const dot = (a, b) => a.reduce((total, value, i) => total + value * b[i], 0);
+const cross = (a, b) => [
+  a[1] * b[2] - a[2] * b[1],
+  a[2] * b[0] - a[0] * b[2],
+  a[0] * b[1] - a[1] * b[0],
+];
+
+function cameraProjection(point, camera) {
+  const [x, y, z] = subtract(point, camera);
+  const depth = -z;
+  return [(width - 1) / 2 + focal * x / depth, (height - 1) / 2 - focal * y / depth];
+}
+
+function sceneProjection([x, y, z]) {
+  return [width / 2 + 116 * (x - 0.68 * y), 333 + 55 * (x + y) - 90 * z];
+}
+
+function drawPath(ctx, points, stroke, fill, closed = false) {
+  ctx.beginPath();
+  ctx.moveTo(...points[0]);
+  for (const point of points.slice(1)) ctx.lineTo(...point);
+  if (closed) ctx.closePath();
+  if (fill) {
+    ctx.fillStyle = fill;
+    ctx.fill();
+  }
+  ctx.strokeStyle = stroke;
+  ctx.stroke();
+}
+
+function drawCuboid(ctx, project, viewpoint, color) {
+  const frontFaces = faces.filter(face => {
+    const [a, b, c] = face.map(i => vertices[i]);
+    const outward = cross(subtract(b, a), subtract(c, a));
+    const sign = Math.sign(dot(outward, subtract(a, center)));
+    return sign * dot(outward, subtract(viewpoint, a)) > 1e-12;
+  });
+  ctx.lineWidth = 2;
+  for (const face of frontFaces) {
+    drawPath(ctx, face.map(i => project(vertices[i])), "#2458a0", color, true);
+  }
+  return new Set(frontFaces.flat());
+}
+
+function render() {
+  const camera = sliders.map(control => Number(control.value));
+  sliders.forEach((control, i) => {
+    document.getElementById(control.id + "-value").value = camera[i].toFixed(2);
+  });
+
+  scene.clearRect(0, 0, width, height);
+  scene.lineWidth = 1;
+  for (let i = -4; i <= 4; i++) {
+    const p = i * 0.35;
+    for (const gridLine of [[[p, -1.4, 0], [p, 1.4, 0]], [[-1.4, p, 0], [1.4, p, 0]]]) {
+      drawPath(scene, gridLine.map(sceneProjection), "#d3dfed");
+    }
+  }
+  [[0.65, 0, 0], [0, 0.65, 0], [0, 0, 0.65]].forEach((end, i) => {
+    scene.lineWidth = 2;
+    const color = ["#ca3037", "#158044", "#175fc9"][i];
+    drawPath(scene, [[0, 0, 0], end].map(sceneProjection), color);
+    scene.fillStyle = color;
+    const [x, y] = sceneProjection(end);
+    scene.fillText(axes[i].toUpperCase(), x + 4, y - 3);
+  });
+  const [cx, cy, cz] = camera;
+  const dx = cz * width / (2 * focal);
+  const dy = cz * height / (2 * focal);
+  const corners = [[cx-dx, cy-dy, 0], [cx+dx, cy-dy, 0], [cx+dx, cy+dy, 0], [cx-dx, cy+dy, 0]];
+  scene.lineWidth = 1;
+  scene.setLineDash([4, 4]);
+  drawPath(scene, corners.map(sceneProjection), "#11818e", null, true);
+  for (const corner of corners) drawPath(scene, [camera, corner].map(sceneProjection), "#11818e");
+  scene.setLineDash([]);
+  drawCuboid(scene, sceneProjection, [2, 3, 4], "#c4dafa");
+  const [sx, sy] = sceneProjection(camera);
+  scene.fillStyle = "#087b86";
+  scene.beginPath();
+  scene.arc(sx, sy, 5, 0, 2 * Math.PI);
+  scene.fill();
+  scene.font = "14px system-ui";
+  scene.fillText("카메라", sx + 8, sy - 7);
+
+  image.clearRect(0, 0, width, height);
+  const project = point => cameraProjection(point, camera);
+  const visible = drawCuboid(image, project, camera, "#dbe9ff");
+  image.fillStyle = "#ba442a";
+  for (const i of visible) {
+    image.beginPath();
+    image.arc(...project(vertices[i]), 3.5, 0, 2 * Math.PI);
+    image.fill();
+  }
+}
+
+sliders.forEach(control => control.addEventListener("input", render));
+document.getElementById("reset").addEventListener("click", () => {
+  sliders.forEach(control => { control.value = control.defaultValue; });
+  render();
+});
+render();
+</script>
+</body>
+</html>

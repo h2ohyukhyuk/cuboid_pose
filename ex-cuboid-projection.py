@@ -1,10 +1,11 @@
 from argparse import ArgumentParser
 from functools import lru_cache
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import combinations, permutations, product
+import json
 from pathlib import Path
 from runpy import run_path
 from tempfile import NamedTemporaryFile
-from time import monotonic, sleep
 from typing import NamedTuple
 
 import numpy as np
@@ -13,10 +14,9 @@ from plotly.subplots import make_subplots
 
 
 IMAGE_SIZE = (640, 480)
-REFRESH_INTERVAL_SECONDS = 2.0
 VERTICAL_FOV = 50.0
-CAMERA_POSITION_CENTER = np.array([1.3, -1.3, 1.3])
-CAMERA_DIRECTION = np.array([-1.0, 1.0, -1.0])
+CAMERA_POSITION_CENTER = np.array([0.0, 0.0, 1.3])
+CAMERA_DIRECTION = np.array([0.0, 0.0, -1.0])
 CORNER_SIDES = np.array(list(product((0, 1), repeat=3)))
 FACES = [
     np.flatnonzero(CORNER_SIDES[:, axis] == side)[[0, 1, 3, 2]]
@@ -189,7 +189,7 @@ def moving_cuboid(elapsed, phase):
     return vertices, rotation, lengths, center
 
 
-def camera_matrices():
+def camera_matrices(direction=CAMERA_DIRECTION):
     """Return K and world-to-camera rotation for X right, Y down, Z forward."""
     width, height = IMAGE_SIZE
     f = (height / 2) / np.tan(np.radians(VERTICAL_FOV / 2))
@@ -198,17 +198,18 @@ def camera_matrices():
         [0, f, (height - 1) / 2],
         [0, 0, 1],
     ])
-    forward = CAMERA_DIRECTION / np.linalg.norm(CAMERA_DIRECTION)
-    right = np.cross(forward, [0.0, 0.0, 1.0])
+    forward = direction / np.linalg.norm(direction)
+    world_up = [0.0, 1.0, 0.0] if np.isclose(abs(forward[2]), 1.0) else [0.0, 0.0, 1.0]
+    right = np.cross(forward, world_up)
     right /= np.linalg.norm(right)
     down = np.cross(forward, right)
     return intrinsics, np.stack((right, down, forward))
 
 
-def create_simulation_scene(elapsed, phase, camera_position):
+def create_simulation_scene(elapsed, phase, camera_position, *, camera_direction=CAMERA_DIRECTION):
     """Set the camera and cuboid poses before generating any observations."""
     local_vertices, object_rotation, lengths, center = moving_cuboid(elapsed, phase)
-    intrinsics, camera_rotation = camera_matrices()
+    intrinsics, camera_rotation = camera_matrices(camera_direction)
     return SimulationScene(
         camera_position=camera_position,
         camera_rotation=camera_rotation,
@@ -363,7 +364,7 @@ def estimate_unmatched_translation(points_3d, detected_points_2d, intrinsics, im
 
 
 def estimate_scale_from_ground_plane(camera_points, intrinsics, plane):
-    """Return scale, visible bottom pixels, and their metric ray-plane intersections."""
+    """Return scale, projected bottom pixels, and their metric ray-plane intersections."""
     plane = np.asarray(plane, dtype=float)
     normal_length = np.linalg.norm(plane[:3])
     if plane.shape != (4,) or not np.isfinite(plane).all() or normal_length == 0:
@@ -376,12 +377,11 @@ def estimate_scale_from_ground_plane(camera_points, intrinsics, plane):
         normal, offset = -normal, -offset
 
     bottom_face = min(FACES, key=lambda face: camera_points[face].mean(axis=0) @ normal)
-    visible, _ = visible_cuboid_features(camera_points)
-    indices = bottom_face[visible[bottom_face] & (camera_points[bottom_face, 2] > 0)]
-    if len(indices) == 0:
-        raise ValueError("카메라 앞에 가려지지 않은 밑면 꼭짓점이 없습니다.")
-    bottom_points = camera_points[indices]
-    # These pixels are computed from the model, so off-image rays are usable.
+    bottom_points = camera_points[bottom_face]
+    bottom_points = bottom_points[bottom_points[:, 2] > 0]
+    if len(bottom_points) == 0:
+        raise ValueError("카메라 앞에 있는 밑면 꼭짓점이 없습니다.")
+    # Model projections provide rays even for occluded or off-image corners.
     pixels = project_camera_points(bottom_points, intrinsics)
 
     homogeneous = np.column_stack((pixels, np.ones(len(pixels))))
@@ -492,28 +492,29 @@ def add_rgb_axes(fig, *, row, origin, length, labels, directions, negative_lengt
         ), row=row, col=1)
 
 
-def add_hypothesis_projections(fig, search, intrinsics):
-    """Overlay the four lowest-scoring wireframes, with the winner drawn last."""
-    other_u, other_v = [], []
-    best_u, best_v = [], []
-    top_indices = sorted(range(len(search.hypotheses)), key=search.hypothesis_scores.__getitem__)[:4]
-    for index in top_indices:
-        camera_points = search.model_points + search.hypotheses[index]
-        in_front = camera_points[:, 2] > 0
-        projected = camera_points @ intrinsics.T
-        projected[in_front, :2] /= projected[in_front, 2, None]
-        u, v = (best_u, best_v) if index == search.best_index else (other_u, other_v)
-        for a, b in EDGES:
-            if in_front[a] and in_front[b]:
-                u.extend((projected[a, 0], projected[b, 0], None))
-                v.extend((projected[a, 1], projected[b, 1], None))
+def add_selected_hypothesis_projection(fig, search, intrinsics):
+    """Draw the selected wireframe in blue, with hidden edges dashed."""
+    camera_points = search.model_points + search.translation
+    in_front = camera_points[:, 2] > 0
+    projected = camera_points @ intrinsics.T
+    projected[in_front, :2] /= projected[in_front, 2, None]
+    _, visible_edges = visible_cuboid_features(camera_points)
+    visible_edges = set(visible_edges)
+    hidden_u, hidden_v = [], []
+    visible_u, visible_v = [], []
+    for a, b in EDGES:
+        if not (in_front[a] and in_front[b]):
+            continue
+        u, v = (visible_u, visible_v) if (a, b) in visible_edges else (hidden_u, hidden_v)
+        u.extend((projected[a, 0], projected[b, 0], None))
+        v.extend((projected[a, 1], projected[b, 1], None))
 
-    for u, v, color, width, label in (
-        (other_u, other_v, "rgba(100, 116, 139, 0.25)", 1, "차순위 이동 가설"),
-        (best_u, best_v, "#d71920", 3, "최종 선택 직육면체"),
+    for u, v, width, dash, label in (
+        (hidden_u, hidden_v, 1.5, "dash", "가려진 모서리"),
+        (visible_u, visible_v, 3, "solid", "최종 선택 직육면체"),
     ):
         fig.add_trace(go.Scatter(
-            x=u, y=v, mode="lines", line=dict(color=color, width=width),
+            x=u, y=v, mode="lines", line=dict(color="#2563eb", width=width, dash=dash),
             name=label, hoverinfo="skip",
         ), row=1, col=3)
 
@@ -553,6 +554,7 @@ def add_scene_and_image(
         directions=np.eye(3), negative_length=1.5,
     )
     _, camera_rotation = camera_matrices()
+    camera_start = len(fig.data)
     add_rgb_axes(
         fig, row=row, origin=camera_position, length=0.25,
         labels=("Xc", "Yc", "Zc"), directions=camera_rotation,
@@ -566,6 +568,7 @@ def add_scene_and_image(
         showlegend=False, hoverinfo="skip",
     ), row=row, col=1)
 
+    camera_end = len(fig.data)
     u, v = [], []
     for a, b in visible_edges:
         u.extend((pixels[a, 0], pixels[b, 0], None))
@@ -583,6 +586,20 @@ def add_scene_and_image(
         hovertemplate="u=%{x:.1f}, v=%{y:.1f} px<extra></extra>",
     ), row=row, col=2)
 
+    return {
+        "camera": [
+            {
+                "index": index,
+                "offsets": (
+                    np.column_stack((trace.x, trace.y, trace.z)) - camera_position
+                ).tolist(),
+            }
+            for index, trace in enumerate(fig.data[camera_start:camera_end], start=camera_start)
+        ],
+        "edges": camera_end,
+        "vertices": camera_end + 1,
+    }
+
 
 def make_figure(
     vertices, pixels, visible_vertices, visible_edges, *,
@@ -590,7 +607,7 @@ def make_figure(
 ):
     width, height = IMAGE_SIZE
     specs = [[{"type": "scene"}, {"type": "xy"}, {"type": "xy"}]]
-    titles = ["원본 3D 장면", "원본 카메라 영상", "이동 가설 재투영 · 상위 4개"]
+    titles = ["원본 3D 장면", "원본 카메라 영상", "최종 이동 가설 재투영"]
     image_panels = [(1, 2, "x"), (1, 3, "x2")]
     if reconstruction is not None:
         specs.append([{"type": "scene"}, {"type": "xy"}, None])
@@ -600,21 +617,23 @@ def make_figure(
         rows=len(specs), cols=3, specs=specs,
         subplot_titles=titles, horizontal_spacing=0.055, vertical_spacing=0.12,
     )
-    add_scene_and_image(
+    preview_traces = add_scene_and_image(
         fig, vertices, pixels, visible_vertices, visible_edges, camera_position, row=1,
     )
     if reconstruction is not None:
         add_scene_and_image(fig, *reconstruction, row=2)
 
+    intrinsics, camera_rotation = camera_matrices()
+    preview_traces["anchors"] = None
     if search is not None:
+        preview_traces["anchors"] = len(fig.data)
         fig.add_trace(go.Scatter(
             x=search.anchors[:, 0], y=search.anchors[:, 1],
             mode="markers+text", text=["1", "2"], textposition="top center",
             name="선택한 기준점",
             marker=dict(symbol="circle-open", size=16, color="#136edd", line=dict(width=3)),
         ), row=1, col=2)
-        intrinsics, _ = camera_matrices()
-        add_hypothesis_projections(fig, search, intrinsics)
+        add_selected_hypothesis_projection(fig, search, intrinsics)
 
     if debug_message:
         fig.add_annotation(
@@ -634,6 +653,15 @@ def make_figure(
     fig.update_layout(
         height=900 if reconstruction is not None else 650, template="plotly_white", legend=dict(orientation="h", y=-0.12),
     )
+    fig.update_layout(meta={"cameraPreview": {
+        "vertices": vertices.tolist(),
+        "faces": [face.tolist() for face in FACES],
+        "intrinsics": intrinsics.tolist(),
+        "rotation": camera_rotation.tolist(),
+        "initial": camera_position.tolist(),
+        "imageSize": IMAGE_SIZE,
+        "traces": preview_traces,
+    }})
     fig.update_scenes(
         aspectmode="data", xaxis_title="X (m)", yaxis_title="Y (m)", zaxis_title="Z (m)",
     )
@@ -733,6 +761,10 @@ def run_trial(rng, *, elapsed, phase, camera_position, use_depth):
     )
 
 
+def camera_controls_script():
+    return Path(__file__).with_name("cuboid-camera-controls.js").read_text(encoding="utf-8")
+
+
 def write_snapshot(fig, output):
     """Publish a complete HTML snapshot so readers never see a partial write."""
     with NamedTemporaryFile(
@@ -740,33 +772,93 @@ def write_snapshot(fig, output):
     ) as temporary_file:
         temporary_path = Path(temporary_file.name)
         try:
-            fig.write_html(temporary_file, auto_open=False)
+            fig.write_html(temporary_file, auto_open=False, post_script=camera_controls_script())
             temporary_file.close()
             temporary_path.replace(output)
         finally:
             temporary_path.unlink(missing_ok=True)
 
 
-def update_snapshots(output, *, use_depth):
-    """Write a new snapshot every two seconds for manual viewing."""
+def save_simulation(output, *, use_depth):
+    """Write one HTML snapshot for manual viewing."""
     rng = np.random.default_rng()
     phase = rng.uniform(0, 2 * np.pi, size=6)
-    camera_position = CAMERA_POSITION_CENTER + rng.uniform(-0.3, 0.3, size=3)
-    sample_seed = int(rng.integers(2**32))
+    camera_position = CAMERA_POSITION_CENTER + np.array([0.0, 0.0, rng.uniform(-0.3, 0.3)])
+    fig = run_trial(rng, elapsed=0, phase=phase, camera_position=camera_position, use_depth=use_depth)
+    write_snapshot(fig, output)
+    print(f"HTML 저장 경로: {output}")
 
-    print(f"HTML 저장 경로: {output}", flush=True)
-    started = next_trial = monotonic()
-    try:
-        while True:
-            fig = run_trial(
-                np.random.default_rng(sample_seed), elapsed=next_trial - started, phase=phase,
-                camera_position=camera_position, use_depth=use_depth,
-            )
-            write_snapshot(fig, output)
-            sleep(max(0, next_trial + REFRESH_INTERVAL_SECONDS - monotonic()))
-            next_trial = monotonic()
-    except KeyboardInterrupt:
-        print("\nHTML 저장을 종료했습니다.")
+
+def parse_camera_position(payload):
+    """Validate a browser camera request against the preview's XYZ bounds."""
+    position = json.loads(payload)
+    if (
+        not isinstance(position, list) or len(position) != 3
+        or any(type(value) not in (int, float) for value in position)
+    ):
+        raise ValueError("카메라 위치는 숫자 세 개여야 합니다.")
+    if not all(lo <= value <= hi for value, (lo, hi) in zip(position, ((-1, 1), (-1, 1), (0.4, 2.2)))):
+        raise ValueError("카메라 위치가 조절 범위를 벗어났습니다.")
+    return np.asarray(position, dtype=float)
+
+
+def serve_simulation(*, use_depth):
+    """Serve one fixed cuboid and recompute its pose on explicit browser requests."""
+    rng = np.random.default_rng()
+    phase = rng.uniform(0, 2 * np.pi, size=6)
+    initial = CAMERA_POSITION_CENTER + np.array([0.0, 0.0, rng.uniform(-0.3, 0.3)])
+    sample_seed = int(rng.integers(2**32))
+    script = camera_controls_script()
+
+    def render_at(camera_position):
+        fig = run_trial(
+            np.random.default_rng(sample_seed), elapsed=0, phase=phase,
+            camera_position=camera_position, use_depth=use_depth,
+        )
+        fig.layout.meta["cameraPreview"]["recalculateUrl"] = "/recalculate"
+        fig.update_layout(uirevision="cuboid-camera")
+        return fig
+
+    class SimulationHandler(BaseHTTPRequestHandler):
+        def reply(self, status, content_type, body):
+            body = body.encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", f"{content_type}; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            if self.path != "/":
+                self.send_error(404)
+                return
+            fig = render_at(initial)
+            self.reply(200, "text/html", fig.to_html(post_script=script))
+
+        def do_POST(self):
+            if self.path != "/recalculate":
+                self.send_error(404)
+                return
+            if self.headers.get_content_type() != "application/json":
+                self.reply(415, "text/plain", "카메라 위치를 JSON으로 보내야 합니다.")
+                return
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                if not 0 < length <= 1024:
+                    raise ValueError("카메라 위치 요청 크기가 유효하지 않습니다.")
+                camera_position = parse_camera_position(self.rfile.read(length))
+            except (ValueError, UnicodeError) as error:
+                self.reply(400, "text/plain", str(error))
+                return
+            self.reply(200, "application/json", render_at(camera_position).to_json())
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), SimulationHandler) as server:
+        print(f"브라우저 주소: http://127.0.0.1:{server.server_port}/", flush=True)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            print("\n카메라 재계산 서버를 종료했습니다.")
 
 
 if __name__ == "__main__":
@@ -775,5 +867,9 @@ if __name__ == "__main__":
     depth_options.add_argument("--depth", action="store_true", help="깊이 스케일도 계산하고 우선 사용")
     depth_options.add_argument("--no-depth", dest="depth", action="store_false", help="바닥 평면만 사용 (기본값)")
     parser.set_defaults(depth=False)
+    parser.add_argument("--serve", action="store_true", help="브라우저에서 카메라 위치를 바꿔 Python 재계산")
     args = parser.parse_args()
-    update_snapshots(Path("cuboid-projection.html").resolve(), use_depth=args.depth)
+    if args.serve:
+        serve_simulation(use_depth=args.depth)
+    else:
+        save_simulation(Path("cuboid-projection.html").resolve(), use_depth=args.depth)
